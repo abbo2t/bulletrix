@@ -9,7 +9,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::Frame;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 type Cells = Vec<(char, Style)>;
 
@@ -23,6 +23,9 @@ pub struct ScreenMap {
     pub crumbs: Vec<Crumb>,
     /// Where the search box's text starts, if it's open.
     pub search: Option<(u16, u16)>,
+    /// Where the terminal's own cursor is shown (traditional style); None
+    /// when the app draws its cursor itself (modal) or it's off screen.
+    pub cursor: Option<(u16, u16)>,
 }
 
 pub struct Crumb {
@@ -115,6 +118,20 @@ pub fn draw(frame: &mut Frame, editor: &mut Editor, keymap: &dyn Keymap, note: O
     }
     editor.scroll_offset = clamp_scroll(editor.scroll_offset, cursor_line, rendered.len(), inner_height);
 
+    // Modal draws its own cursor (a block in NORMAL, an underline in
+    // INSERT); traditional uses the terminal's, so it looks and blinks the
+    // way the user has their terminal set up.
+    let terminal_cursor = editor.style() == EditingStyle::Traditional;
+    let mut cursor = None;
+    if terminal_cursor && (editor.scroll_offset..editor.scroll_offset + inner_height).contains(&cursor_line) {
+        if let Some((node, r)) = rendered.get(cursor_line) {
+            cursor = Some((
+                inner.x + r.text_col + cursor_column(editor, *node, r),
+                inner.y + (cursor_line - editor.scroll_offset) as u16,
+            ));
+        }
+    }
+
     let screen_lines = rendered
         .iter()
         .skip(editor.scroll_offset)
@@ -143,14 +160,21 @@ pub fn draw(frame: &mut Frame, editor: &mut Editor, keymap: &dyn Keymap, note: O
     );
 
     let mut search = None;
-    if let Some((query, cursor)) = editor.search_input() {
+    if let Some((query, search_cursor)) = editor.search_input() {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::Magenta));
         let inner = block.inner(chunks[2]);
         search = Some((inner.x, inner.y));
-        frame.render_widget(Paragraph::new(search_line(query, cursor)).block(block), chunks[2]);
+        frame.render_widget(
+            Paragraph::new(search_line(query, search_cursor, !terminal_cursor)).block(block),
+            chunks[2],
+        );
+        if terminal_cursor {
+            let before: usize = query.chars().take(search_cursor).map(|c| c.width().unwrap_or(0)).sum();
+            cursor = Some((inner.x + before as u16, inner.y));
+        }
     }
 
     // Leading, not trailing: the help text is usually wider than the terminal.
@@ -163,16 +187,44 @@ pub fn draw(frame: &mut Frame, editor: &mut Editor, keymap: &dyn Keymap, note: O
         chunks[3],
     );
 
-    ScreenMap {
+    let screen = ScreenMap {
         lines: screen_lines,
         crumbs,
         search,
+        cursor,
+    };
+    // Without this ratatui hides the terminal's cursor for the frame.
+    if let Some(position) = screen.cursor {
+        frame.set_cursor_position(position);
     }
+    screen
 }
 
-fn search_line(query: &str, cursor: usize) -> Line<'static> {
+/// Columns from the start of `r`'s screen line to the editor's cursor,
+/// which `cursor_line` has already placed on that line.
+fn cursor_column(editor: &Editor, node: NodeId, r: &Rendered) -> u16 {
+    let n = editor.outline.get(node);
+    let (text, cursor) = match r.kind {
+        LineKind::Text { .. } => (n.text.as_str(), editor.cursor),
+        LineKind::Note { line } => {
+            let before: usize = n.note.split('\n').take(line).map(|l| l.chars().count() + 1).sum();
+            (n.note.split('\n').nth(line).unwrap_or(""), editor.cursor.saturating_sub(before))
+        }
+    };
+    let width: usize = text
+        .chars()
+        .skip(r.chars.start)
+        .take(cursor.saturating_sub(r.chars.start))
+        .map(|c| c.width().unwrap_or(0))
+        .sum();
+    width as u16
+}
+
+fn search_line(query: &str, cursor: usize, draw_cursor: bool) -> Line<'static> {
     let mut cells: Cells = query.chars().map(|c| (c, Style::default())).collect();
-    apply_cursor(&mut cells, cursor, false);
+    if draw_cursor {
+        apply_cursor(&mut cells, cursor, false);
+    }
     let mut spans = cells_to_spans(cells);
     if query.is_empty() {
         spans.push(Span::styled(
@@ -249,6 +301,8 @@ fn render_row(editor: &Editor, row: &Row, is_selected: bool) -> Vec<Rendered> {
     let node = editor.outline.get(row.node);
     let insert = editor.mode() == Mode::Insert;
     let width = editor.viewport_width;
+    // Traditional shows the terminal's own cursor instead (see `draw`).
+    let draw_cursor = is_selected && editor.style() == EditingStyle::Modal;
 
     let cols = row_layout(row);
     let bullet = if row.is_header {
@@ -271,7 +325,7 @@ fn render_row(editor: &Editor, row: &Row, is_selected: bool) -> Vec<Rendered> {
     }
     let mut cells: Cells = node.text.chars().map(|c| (c, text_style)).collect();
     apply_tag_highlight(&mut cells, &node.text);
-    if is_selected && !editor.editing_note {
+    if draw_cursor && !editor.editing_note {
         apply_cursor(&mut cells, editor.cursor, insert);
     }
     let labels = editor.jump_labels_for(row.node);
@@ -306,7 +360,7 @@ fn render_row(editor: &Editor, row: &Row, is_selected: bool) -> Vec<Rendered> {
     if editor.shows_note(row.node) {
         let note_style = Style::default().fg(Color::Gray).add_modifier(Modifier::ITALIC);
         let mut cells: Cells = node.note.chars().map(|c| (c, note_style)).collect();
-        if is_selected && editor.editing_note {
+        if draw_cursor && editor.editing_note {
             apply_cursor(&mut cells, editor.cursor, insert);
         }
         let note_lines = node.note.split('\n').zip(cells.split(|(c, _)| *c == '\n'));
@@ -437,7 +491,7 @@ fn cells_to_spans(cells: Cells) -> Vec<Span<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::action::{Action, SearchOp};
+    use crate::action::{Action, InsertAt, SearchOp};
     use crate::keymap;
     use model::Outline;
     use ratatui::backend::TestBackend;
@@ -510,10 +564,73 @@ mod tests {
     }
 
     #[test]
-    fn insert_cursor_stands_out_from_the_yellow_text() {
-        let mut ed = editor_with(&["alpha"], EditingStyle::Traditional);
+    fn modal_insert_cursor_stands_out_from_the_yellow_text() {
+        let mut ed = editor_with(&["alpha"], EditingStyle::Modal);
         ed.cursor = 1;
+        ed.apply(Action::EnterInsert(InsertAt::Cursor));
         assert_eq!(colours_at(&mut ed, 2, "alpha"), [Color::Yellow, Color::Reset, Color::Yellow, Color::Yellow, Color::Yellow]);
+    }
+
+    /// Draws a 60x10 frame; returns the screen map and where ratatui put the
+    /// terminal's cursor.
+    fn draw_with_cursor(editor: &mut Editor) -> (ScreenMap, ratatui::layout::Position) {
+        let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        let km = keymap::for_style(editor.style());
+        let mut screen = ScreenMap::default();
+        terminal.draw(|f| screen = draw(f, editor, km.as_ref(), None)).unwrap();
+        let position = terminal.get_cursor_position().unwrap();
+        (screen, position)
+    }
+
+    #[test]
+    fn traditional_shows_the_terminals_own_cursor_and_draws_none() {
+        let mut ed = editor_with(&["alpha", "bravo"], EditingStyle::Traditional);
+        ed.cursor = 2;
+        let (screen, position) = draw_with_cursor(&mut ed);
+        assert_eq!(screen.cursor, Some((3 + 2, 2)));
+        assert_eq!((position.x, position.y), (5, 2));
+        assert!(colours_at(&mut ed, 2, "alpha").iter().all(|&c| c == Color::Yellow), "no drawn cursor cell");
+    }
+
+    #[test]
+    fn traditional_cursor_follows_wrapping_wide_characters_and_notes() {
+        let long = fourteen_words();
+        let mut ed = editor_with(&[&long, "日本"], EditingStyle::Traditional);
+        ed.cursor = 55 + 5; // second screen line of the wrapped item
+        assert_eq!(draw_with_cursor(&mut ed).0.cursor, Some((3 + 5, 3)));
+        ed.cursor = long.len(); // after the last character
+        assert_eq!(draw_with_cursor(&mut ed).0.cursor, Some((3 + 14, 3)));
+
+        ed.apply(Action::MoveDown); // "日本" on y=4
+        ed.cursor = 1;
+        assert_eq!(draw_with_cursor(&mut ed).0.cursor, Some((3 + 2, 4)), "after one wide character");
+
+        ed.apply(Action::ToggleNote);
+        for c in "ab\ncd".chars() {
+            ed.apply(Action::InsertChar(c));
+        }
+        // note lines on y=5,6, note text from x = 1 + 4
+        assert_eq!(draw_with_cursor(&mut ed).0.cursor, Some((5 + 2, 6)));
+    }
+
+    #[test]
+    fn traditional_cursor_moves_into_the_open_search_box() {
+        let mut ed = editor_with(&["alpha"], EditingStyle::Traditional);
+        ed.apply(Action::OpenSearch);
+        for c in "ab".chars() {
+            ed.apply(Action::Search(SearchOp::Insert(c)));
+        }
+        let (screen, _) = draw_with_cursor(&mut ed);
+        let (x, y) = screen.search.unwrap();
+        assert_eq!(screen.cursor, Some((x + 2, y)));
+    }
+
+    #[test]
+    fn modal_draws_its_own_cursor_and_hides_the_terminals() {
+        let mut ed = editor_with(&["alpha"], EditingStyle::Modal);
+        assert_eq!(draw_with_cursor(&mut ed).0.cursor, None);
+        ed.apply(Action::EnterInsert(InsertAt::Cursor));
+        assert_eq!(draw_with_cursor(&mut ed).0.cursor, None);
     }
 
     #[test]
