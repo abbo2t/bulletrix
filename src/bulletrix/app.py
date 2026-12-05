@@ -10,13 +10,15 @@ from textual.widgets import Input, Static
 
 from . import storage
 from .models import Node, Outline
-from .outline_view import OutlineView
+from .outline_view import Mode, OutlineView
 
-HELP = (
-    "Enter:new  Tab/⇧Tab:indent  ^↑↓:move  ^→/^←:zoom  "
-    "^D:done  ^K:collapse  ^O:note  ^N:child  ^F:search  ^H:hide-done  "
-    "^Z:undo  ^Y:redo  ^C:copy  ^S:save  ^Q:quit"
+NORMAL_HELP = (
+    "i/a/I/A:insert  o/O:open  dd:delete  cc:change  yy:copy  hjkl:move  s:jump  "
+    "Enter/L:zoom-in  H:zoom-out  Space/za/zo/zc:fold  gg/G:top/bottom  "
+    "x:del-char  >>/<<:indent  /:search  ^D:done  ^O:note  ^H:hide-done  "
+    "u:undo  ^R:redo  ^S:save  q:quit"
 )
+INSERT_HELP = "Esc:normal  Enter:new line  Tab/⇧Tab:indent  Backspace/Delete:edit  ^D:done  ^O:note"
 
 
 class BulletrixApp(App):
@@ -51,7 +53,6 @@ class BulletrixApp(App):
         ("ctrl+f", "search", "Search"),
         ("ctrl+s", "save_now", "Save"),
         ("ctrl+h", "toggle_hide_completed", "Hide done"),
-        ("ctrl+c", "copy_task", "Copy task"),
         ("ctrl+q", "quit", "Quit"),
         ("escape", "close_search", "Close search"),
     ]
@@ -86,8 +87,13 @@ class BulletrixApp(App):
         return " › ".join(crumbs)
 
     def _status_text(self) -> str:
+        jump_hint = self.outline_view.jump_hint
+        if jump_hint:
+            return f"-- JUMP --  {jump_hint}  (Esc to cancel)"
         hide = "on" if self.outline.hide_completed else "off"
-        return f"{HELP}  |  hide-done:{hide}"
+        mode = self.outline_view.mode
+        help_text = NORMAL_HELP if mode is Mode.NORMAL else INSERT_HELP
+        return f"-- {mode.value} --  {help_text}  |  hide-done:{hide}"
 
     def _sync_view_state(self) -> None:
         self.outline.selected_id = self.outline_view.selected_id
@@ -108,8 +114,11 @@ class BulletrixApp(App):
         self.outline_view.selected_id = node.id
         self.outline_view.cursor = 0
         self.outline_view.editing_note = False
+        self.outline_view.mode = Mode.NORMAL
+        self.outline_view._jump_awaiting_char = False
+        self.outline_view._jump_targets = {}
         self._handle_change()
-        self.outline_view.refresh()
+        self.outline_view.refresh(layout=True)
 
     # -- actions -------------------------------------------------------------
     def action_search(self) -> None:
